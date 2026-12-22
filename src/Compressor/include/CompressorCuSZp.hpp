@@ -3,8 +3,6 @@
 #include "cuda_utils.hpp"
 #include "cuSZp.h"
 #include <cuda_runtime.h>
-#include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -18,7 +16,7 @@
  *
  * cuSZp reconstructs each value as quantum x 2 x bound, so decompression
  * needs the bound the field was compressed with. GPUZIP compresses with a
- * bound relative to each field's range (ErrorBound x (max - min)), which
+ * bound relative to each field's largest magnitude (ErrorBound x max|x|), which
  * only the compressing side knows; it travels in this header.
  */
 struct CuSZpHeader {
@@ -95,7 +93,7 @@ protected:
     if (float_kind_ == "float")
     {
       const float *in = reinterpret_cast<const float *>(buf_in);
-      const float bound = (float)effectiveBound(maxFloat(in, n_), minFloat(in, n_));
+      const float bound = (float)effectiveBound(maxFloat(in, n_));
       cuSZp_compress_1D_fixed_f32(reinterpret_cast<float *>(buf_in), out, n_,
                                   &payload, bound, cudaStreamDefault);
       h.bound = bound;
@@ -103,7 +101,7 @@ protected:
     else if (float_kind_ == "double")
     {
       const double *in = reinterpret_cast<const double *>(buf_in);
-      const double bound = effectiveBound(maxDouble(in, n_), minDouble(in, n_));
+      const double bound = effectiveBound(maxDouble(in, n_));
       cuSZp_compress_1D_fixed_f64(reinterpret_cast<double *>(buf_in), out, n_,
                                   &payload, bound, cudaStreamDefault);
       h.bound = bound;
@@ -123,7 +121,7 @@ protected:
    *
    * The bound comes from the buffer's header: cuSZp reconstructs each value
    * as quantum x 2 x bound, so it must be the bound the field was compressed
-   * with (relative to that field's range), not the configured ErrorBound.
+   * with (relative to that field's max|x|), not the configured ErrorBound.
    * The output is cleared first: cuSZp leaves the blocks it quantized to
    * zero unwritten.
    *
@@ -211,18 +209,14 @@ protected:
 
 private:
   std::string float_kind_;
-  const double error_bound_; ///< Error bound relative to each field's range (ErrorBound).
+  const double error_bound_; ///< Error bound relative to each field's max|x| (ErrorBound).
 
-  /// The absolute bound a field is compressed with: ErrorBound x (max - min).
-  /// A constant field (all zeros in the first time steps) has no range; then
-  /// ErrorBound x |value| (or ErrorBound if the value is 0), so that cuSZp
-  /// never gets a zero bound (it divides by it).
-  double effectiveBound(double mx, double mn) const {
-    const double b = error_bound_ * (mx - mn);
-    if (b > 0.0)
-      return b;
-    const double mag = std::max(std::fabs(mx), std::fabs(mn));
-    return error_bound_ * (mag > 0.0 ? mag : 1.0);
+  /// The absolute bound a field is compressed with: ErrorBound x max|x|
+  /// (maxFloat and maxDouble return the largest magnitude). An all-zero field
+  /// (the first time steps) gets ErrorBound, so that cuSZp never gets a zero
+  /// bound (it divides by it).
+  double effectiveBound(double maxAbs) const {
+    return error_bound_ * (maxAbs > 0.0 ? maxAbs : 1.0);
   }
   const size_t n1_;          ///< First dimension of input data.
   const size_t n2_;          ///< Second dimension of input data.
