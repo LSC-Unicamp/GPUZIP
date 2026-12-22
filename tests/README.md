@@ -25,4 +25,8 @@ The build downloads Thrust 2.0.1 and nvCOMP 2.6.1 (the package used by
 `-DNVCOMP_ROOT=/path/to/nvcomp-linux-x86_64-5.3.0.16_cuda12-archive` (nvCOMP 5.x
 keeps the native Bitcomp headers under `include/nvcomp/native/`).
 
+The cuSZp round trip (`cuszp_roundtrip`: every restored value within the bound its
+field was compressed with) is opt-in: `-DGPUZIP_TEST_CUSZP=1` downloads cuSZp V3.0.0
+and builds it.
+
 On a cluster, build on the login node and run `ctest` inside a GPU job.
