@@ -86,7 +86,8 @@ find_package(nvcomp REQUIRED)
 # -Dpybind11_DIR=$(python -c "import pybind11; print(pybind11.get_cmake_dir())")),
 # so building an sdist does not require the pybind11 git submodule to be checked out.
 find_package(pybind11 CONFIG REQUIRED)
-include_directories(${ZFP_SOURCE_DIR}/include ${NVCOMP_SRC_DIR}/include)
+# nvCOMP 5.x keeps the native Bitcomp API under include/nvcomp/native/
+include_directories(${ZFP_SOURCE_DIR}/include ${NVCOMP_SRC_DIR}/include ${NVCOMP_SRC_DIR}/include/nvcomp)
 
 # GPUZIP's compressor sources. In a git checkout they live in ../src; in an sdist,
 # setup.py copies them into ./gpuzip_src (see its sdist command).
@@ -104,7 +105,6 @@ add_library(gpuzip_cuda_utils STATIC
 target_include_directories(gpuzip_cuda_utils PUBLIC
     ${GPUZIP_SRC_DIR}/Compressor/include
     ${CUDAToolkit_INCLUDE_DIRS})
-target_link_libraries(gpuzip_cuda_utils PUBLIC Thrust)
 
 pybind11_add_module(gpuzipy ./csrc/gpuzipy.cpp)
 target_include_directories(gpuzipy PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
