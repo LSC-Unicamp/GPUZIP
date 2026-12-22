@@ -26,9 +26,10 @@ protected:
   Field_t *currs;
   Field_t *prevs;
   bool *prefetched;
-  cudaStream_t *pci;
-  cudaStream_t *d2d;
+  cudaStream_t *pci = nullptr;
+  cudaStream_t *d2d = nullptr;
   size_t maxChkptLen;
+  bool freed = false;   // free() released the slots, the streams and their pinned arrays
 
   friend class GPUCheckpointCacheMemento;
 
@@ -150,8 +151,6 @@ public:
     this->capacity = capacity;
     this->order = (int *)malloc(capacity * sizeof(int));
     this->timesteps = (int *)malloc(capacity * sizeof(int));
-    this->currs = (Field_t *)malloc(capacity * sizeof(Field_t));
-    this->prevs = (Field_t *)malloc(capacity * sizeof(Field_t));
     this->prefetched = (bool *)malloc(capacity * sizeof(bool));
     this->lastused = (int *)malloc(capacity * sizeof(int));
     this->length = 0;
@@ -164,6 +163,9 @@ public:
           cudaMallocHost(&(pci), capacity * sizeof(cudaStream_t)));
       GPUZIP_CUDA_CHECK(
           cudaMallocHost(&(d2d), capacity * sizeof(cudaStream_t)));
+    } else {   // dry runs: no device memory, the fields only carry metadata
+      currs = (Field_t *)malloc(capacity * sizeof(Field_t));
+      prevs = (Field_t *)malloc(capacity * sizeof(Field_t));
     }
 
     for (int i = 0; i < capacity; i++) {
@@ -186,6 +188,10 @@ public:
 
   ~GPUCheckpointCache() {
     free();
+    ::free(order);
+    ::free(timesteps);
+    ::free(prefetched);
+    ::free(lastused);
   }
 
   /**
@@ -216,9 +222,14 @@ public:
   }
 
   /**
-   * @brief Frees up all memory allocated by the cache.
+   * @brief Frees the slots, the streams and the arrays that hold them (pinned
+   * host memory when maxChkptLen > 0). Safe to call more than once: the
+   * destructor calls it again after an explicit free().
    */
   void free() {
+    if (freed)
+      return;
+    freed = true;
     if (maxChkptLen > 0) {
       for (int i = 0; i < capacity; i++) {
         GPUZIP_CUDA_CHECK(cudaFree(currs[i].data));
@@ -226,7 +237,16 @@ public:
         GPUZIP_CUDA_CHECK(cudaStreamDestroy(d2d[i]));
         GPUZIP_CUDA_CHECK(cudaStreamDestroy(pci[i]));
       }
+      GPUZIP_CUDA_CHECK(cudaFreeHost(currs));
+      GPUZIP_CUDA_CHECK(cudaFreeHost(prevs));
+      GPUZIP_CUDA_CHECK(cudaFreeHost(pci));
+      GPUZIP_CUDA_CHECK(cudaFreeHost(d2d));
+    } else {
+      ::free(currs);
+      ::free(prevs);
     }
+    currs = prevs = nullptr;
+    pci = d2d = nullptr;
   }
 
   /**
