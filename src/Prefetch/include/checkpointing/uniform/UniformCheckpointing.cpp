@@ -22,167 +22,106 @@
  * @author Bruno Ortega <brunoteixeira@estudante.ufscar.br>
  * @date Jun 3rd, 2026
  *
- * This class extends the base `Checkpointing` class to provide specific
- * checkpointing actions (save, restore, forward, backward, terminate) using
- * a fixed-spacing checkpoint distribution strategy.
+ * The schedule follows the action protocol of GPUZIP's Revolve:
+ *   - SAVE 0 stores the initial condition; the forward steps are numbered
+ *     1 .. steps-1, and FORWARD t advances the field to time step t;
+ *   - checkpoints are taken every `cadence` = steps / snaps + 1 steps, at
+ *     0, c, 2c, ... below steps-1 (SAVE t right after FORWARD t). That stores
+ *     ceil((steps-1) / c) checkpoints, which can be fewer than `snaps`;
+ *   - BACKWARD t runs the adjoint step of t on the field after FORWARD 1 .. t,
+ *     for t = steps-1 down to 0. The first one runs on the field the forward
+ *     sweep left; each later one restores the last checkpoint at or before t,
+ *     (t / c) * c, and recomputes FORWARD up to t;
+ *   - TERMINATE (time step -1, as TraceCheckpointing) after BACKWARD 0.
  *
- * The algorithm stores checkpoints at approximately uniform timestep
- * intervals and, during the adjoint phase, restores the most recent
- * checkpoint and recomputes forward states as needed before executing
- * backward operations.
+ * The checkpoints are computed from the cadence, never stored in a list, so
+ * nothing is read out of range, and reset() takes the current `snaps`: a
+ * Reset() after the count changes gives the schedule of the new count.
  */
 class UniformCheckpointing : public Checkpointing {
 
 private:
-  std::vector<int> checkpoints; //< Vector that stores the timestep value of each checkpoint.
-  int checkpoint_idx = 0;       //< Checkpoint index to access its timestep value.
-  bool adjoint = false;         //< Indicates whether execution is currently in
-                                // the forward or in the adjoint phase.
-  bool save = false;            //< Controls the two-step checkpoint creation process:
-                                // first issue FORWARD, then SAVE for the same timestep.
-  bool restore = false;         //< Controls the two-step restore sequence:
-                                // first execute BACKWARD at a checkpoint boundary,
-                                // then issue RESTORE on the next scheduler call.
-  int current_ts = 1;           //< Current timestep.
-  int adj_fwd_ts = 0;           //< Current timestep during forward recomputation
-                                // in the adjoint phase.
+  enum Phase { kForward, kAdjoint, kDone };
+
+  Phase phase = kForward; ///< Forward sweep, adjoint sweep, or terminated.
+  int cadence = 1;        ///< Steps between two checkpoints.
+  int field = 0;          ///< Time step of the forward field after the last action.
+  bool saved = false;     ///< Forward sweep: the checkpoint at `field` is saved.
+  int target = 0;         ///< Adjoint sweep: the next time step to run BACKWARD on.
+
+  bool isCheckpoint(int t) const { return t % cadence == 0 && t < steps - 1; }
 
 protected:
-
   /**
-   * @brief Resets the internal state of the checkpointing process.
-   *
-   * Sets `checkpoints`, `checkpoint_idx`, `adjoint`, `save`, `restore`,
-   * `current_ts` and `adj_fwd_ts` to their initial values.
-   * This is typically called to reinitialize the checkpointing algorithm.
+   * @brief Starts the schedule again, with the current `snaps`.
    */
   void reset() override {
-    checkpoints.clear();
-    setCheckpoints();
-    checkpoint_idx = 0;
-    adjoint = false;
-    save = false;
-    restore = false;
-    current_ts = 1;
-    adj_fwd_ts = 0;
+    cadence = steps / snaps + 1;
+    phase = kForward;
+    field = 0;
+    saved = false;
+    target = steps - 1;
   }
 
   /**
-   * @brief Sets the checkpoints vector with its timesteps.
-   *
-   * Computes approximately uniformly spaced checkpoint locations
-   * and stores their timestep indices in the internal checkpoint list.
-   */
-  void setCheckpoints() {
-
-    checkpoints.push_back(1);
-
-    for (int i = 1; i < snaps; i++) {
-        int cp = std::round(i * static_cast<double>(steps) / snaps);
-        checkpoints.push_back(cp);
-    }
-  }
-
-  /**
-   * @brief Determines the next action to perform in the checkpointing process.
-   *
-   * @return An `Action` object describing the next step, including its type and
-   * relevant parameters.
+   * @brief The next action of the schedule (see the class description).
    */
   Action getAction() override {
-    // Forward from first to last timestep
-    if(!adjoint){
-      // At last timestep, forward finishes and adjoint begins
-      if(current_ts == steps) {
-        adjoint = true;
-        checkpoint_idx--;
-        return Action(current_ts, ACTION_FORWARD);
-      }            
-      
-      // Apply forward and save for the current timestep
-      if(current_ts == checkpoints[checkpoint_idx]) {
-        if(!save) {
-          save = true;
-          return Action(current_ts, ACTION_FORWARD);
-        }
-        save = false;
-        current_ts++;
-        checkpoint_idx++;
-        return Action(current_ts-1, ACTION_SAVE);
+    if (phase == kForward) {
+      if (isCheckpoint(field) && !saved) {
+        saved = true;
+        return Action(field, ACTION_SAVE);
       }
-
-      // Apply forward for the current timestep
-      current_ts++;
-      return Action(current_ts-1, ACTION_FORWARD);
-    }
-
-    // Adjoint from last to first timestep
-    // Beginning of a recomputation interval.
-    if(current_ts == steps || current_ts == checkpoints[checkpoint_idx+1]){
-      
-      // First visit: execute backward at the interval boundary.
-      if(!restore) {
-        restore = true;
-        return Action(current_ts, ACTION_BACKWARD);
+      if (field < steps - 1) {
+        field++;
+        saved = false;
+        return Action(field, ACTION_FORWARD);
       }
-
-      // No remaining checkpoints to restore: adjoint phase finished.
-      if(checkpoint_idx < 0)
-        return Action(current_ts, ACTION_TERMINATE);
-
-      // Second visit: restore the previous checkpoint.
-      adj_fwd_ts = checkpoints[checkpoint_idx];
-      restore = false;
-      current_ts--;
-      checkpoint_idx--;
-      return Action(checkpoints[checkpoint_idx+1], ACTION_RESTORE);
+      phase = kAdjoint; // the field is that of steps-1: its adjoint step needs no restore
+      target = steps - 1;
     }
-
-    // Recompute forward states from the restored checkpoint
-    // until reaching the current adjoint timestep.
-    if(adj_fwd_ts <= current_ts) {
-      adj_fwd_ts++;
-      return Action(adj_fwd_ts-1, ACTION_FORWARD);
-    } else { // Recomputed state available: execute backward.
-      current_ts--;
-      adj_fwd_ts = checkpoints[checkpoint_idx+1];
-      return Action(current_ts+1, ACTION_BACKWARD);
+    if (phase == kAdjoint) {
+      if (target < 0) {
+        phase = kDone;
+      } else if (field == target) {
+        return Action(target--, ACTION_BACKWARD);
+      } else if (field > target) {
+        field = (target / cadence) * cadence;
+        return Action(field, ACTION_RESTORE);
+      } else {
+        field++;
+        return Action(field, ACTION_FORWARD);
+      }
     }
-
-    return Action(current_ts, ACTION_ERROR);
+    return Action(-1, ACTION_TERMINATE);
   }
-
 
   /**
-   * @brief Returns the configured number of checkpoints.
-   *
-   * Uniform checkpointing requires the number of checkpoints (`snaps`)
-   * to be explicitly defined during construction.
-   *
-   * @return The configured number of checkpoints.
+   * @brief The number of checkpoints the schedule stores: ceil((steps-1) / cadence),
+   * at most `snaps`.
    */
   int getNumberOfCheckpoints() override {
-    if (snaps == 0) {
-          GPUZIPLogger::Error("There must be set a value for snapshots.\n");
-    }
-    return snaps;
+    return (steps - 1 + cadence - 1) / cadence;
   }
-  
-public:
 
+public:
   /**
    * @brief Constructor for the UniformCheckpointing class.
    *
-   * @param steps The number of computational steps for which checkpointing is
-   * required.
-   * @param _snaps Total number of checkpoints used by the algorithm.
-   *
-   * Initializes the base `Checkpointing` class and computes the uniformly
-   * distributed checkpoint locations.
+   * @param steps The number of time steps (at least 2).
+   * @param _snaps The number of checkpoints asked for (at least 1). The
+   * schedule stores GetNumberOfCheckpoints() of them, which can be fewer.
    */
-  UniformCheckpointing(int steps, int _snaps) 
-      : Checkpointing(steps) { 
-        snaps = _snaps;
-        setCheckpoints(); 
+  UniformCheckpointing(int steps, int _snaps) : Checkpointing(steps) {
+    if (_snaps <= 0) {
+      GPUZIPLogger::Error("UniformCheckpointing requires snaps > 0 (got %d).\n", _snaps);
+      exit(-1);
+    }
+    if (steps < 2) {
+      GPUZIPLogger::Error("UniformCheckpointing requires at least 2 time steps (got %d).\n", steps);
+      exit(-1);
+    }
+    snaps = _snaps;
+    reset();
   }
 };
