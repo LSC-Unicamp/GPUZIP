@@ -3,10 +3,34 @@
 #include "cuda_utils.hpp"
 #include "cuSZp.h"
 #include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+/**
+ * @brief The header GPUZIP writes in front of cuSZp's bytes.
+ *
+ * cuSZp reconstructs each value as quantum x 2 x bound, so decompression
+ * needs the bound the field was compressed with. GPUZIP compresses with a
+ * bound relative to each field's range (ErrorBound x (max - min)), which
+ * only the compressing side knows; it travels in this header.
+ */
+struct CuSZpHeader {
+  uint64_t magic;    ///< kCuSZpMagic
+  double bound;      ///< the absolute bound the field was compressed with
+  uint64_t elements; ///< values in the field
+  uint64_t payload;  ///< cuSZp's bytes after the header
+};
+constexpr uint64_t kCuSZpMagic = 0x31505a5355435a47ull; // "GZCUSZP1"
+/// The header's room; 256 keeps cuSZp's bytes aligned as cudaMalloc's are.
+constexpr size_t kCuSZpHeaderBytes = 256;
+static_assert(sizeof(CuSZpHeader) <= kCuSZpHeaderBytes, "the cuSZp header must fit its room");
 
 /**
  * @class CompressorCuSZp
@@ -63,56 +87,74 @@ protected:
    * @return The size of the compressed data in bytes.
    */
   size_t compress(decompressType *buf_in, compressedType *buf_out) override {
-    size_t compressed_size;
+    size_t payload = 0;
+    CuSZpHeader h{};
+    h.magic = kCuSZpMagic;
+    h.elements = n_;
+    unsigned char *out = reinterpret_cast<unsigned char *>(buf_out) + kCuSZpHeaderBytes;
     if (float_kind_ == "float")
     {
-      float rel_errbound = error_bound_ *
-                          (maxFloat(reinterpret_cast<float *>(buf_in), n_) -
-                          minFloat(reinterpret_cast<float *>(buf_in), n_));
-
-      cuSZp_compress_1D_fixed_f32(reinterpret_cast<float *>(buf_in),
-                                  reinterpret_cast<unsigned char *>(buf_out), n_,
-                                  &compressed_size, rel_errbound,
-                                  cudaStreamDefault);
+      const float *in = reinterpret_cast<const float *>(buf_in);
+      const float bound = (float)effectiveBound(maxFloat(in, n_), minFloat(in, n_));
+      cuSZp_compress_1D_fixed_f32(reinterpret_cast<float *>(buf_in), out, n_,
+                                  &payload, bound, cudaStreamDefault);
+      h.bound = bound;
     }
     else if (float_kind_ == "double")
     {
-      double rel_errbound = error_bound_ *
-                          (maxDouble(reinterpret_cast<double *>(buf_in), n_) -
-                          minDouble(reinterpret_cast<double *>(buf_in), n_));
-
-      cuSZp_compress_1D_fixed_f64(reinterpret_cast<double *>(buf_in),
-                                  reinterpret_cast<unsigned char *>(buf_out), n_,
-                                  &compressed_size, rel_errbound,
-                                  cudaStreamDefault);
+      const double *in = reinterpret_cast<const double *>(buf_in);
+      const double bound = effectiveBound(maxDouble(in, n_), minDouble(in, n_));
+      cuSZp_compress_1D_fixed_f64(reinterpret_cast<double *>(buf_in), out, n_,
+                                  &payload, bound, cudaStreamDefault);
+      h.bound = bound;
     }
-    return compressed_size;
+    else
+    {
+      throw std::invalid_argument("invalid argument for float_kind");
+    }
+    h.payload = payload;
+    if (cudaMemcpy(buf_out, &h, sizeof(h), cudaMemcpyHostToDevice) != cudaSuccess)
+      throw std::runtime_error("cuSZp: cannot write the header");
+    return kCuSZpHeaderBytes + payload;
   }
 
   /**
    * @brief Decompresses a cuSZp-compressed buffer.
    *
+   * The bound comes from the buffer's header: cuSZp reconstructs each value
+   * as quantum x 2 x bound, so it must be the bound the field was compressed
+   * with (relative to that field's range), not the configured ErrorBound.
+   * The output is cleared first: cuSZp leaves the blocks it quantized to
+   * zero unwritten.
+   *
    * @param buf_in Pointer to the compressed data buffer (device memory).
    * @param buf_out Pointer to the output decompressed data buffer (device
    * memory).
-   * @param compressed_size The size of the compressed input buffer (default:
-   * -1, not used in cuSZp).
+   * @param compressed_size The size of the compressed input buffer (not used:
+   * the header holds cuSZp's size).
    */
   void decompress(compressedType *buf_in, decompressType *buf_out,
                   size_t compressed_size = -1) override {
+    CuSZpHeader h{};
+    if (cudaMemcpy(&h, buf_in, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess)
+      throw std::runtime_error("cuSZp: cannot read the header");
+    if (h.magic != kCuSZpMagic || h.elements != n_)
+      throw std::runtime_error("cuSZp: not a buffer of this compressor");
+    unsigned char *in = reinterpret_cast<unsigned char *>(buf_in) + kCuSZpHeaderBytes;
+    // cuSZp writes only the blocks whose quantized values are not all zero; it
+    // expects a zeroed output, and the output here is a field that holds data.
+    const size_t elem = float_kind_ == "double" ? sizeof(double) : sizeof(float);
+    if (cudaMemset(buf_out, 0, n_ * elem) != cudaSuccess)
+      throw std::runtime_error("cuSZp: cannot clear the output");
     if (float_kind_ == "float")
     {
-        cuSZp_decompress_1D_fixed_f32(reinterpret_cast<float *>(buf_out),
-                                     reinterpret_cast<unsigned char *>(buf_in), n_,
-                                     compressed_size, error_bound_,
-                                     cudaStreamDefault);
+        cuSZp_decompress_1D_fixed_f32(reinterpret_cast<float *>(buf_out), in, n_,
+                                     h.payload, (float)h.bound, cudaStreamDefault);
     }
     else if (float_kind_ == "double")
     {
-        cuSZp_decompress_1D_fixed_f64(reinterpret_cast<double *>(buf_out),
-                                      reinterpret_cast<unsigned char *>(buf_in), n_,
-                                      compressed_size, error_bound_,
-                                      cudaStreamDefault);
+        cuSZp_decompress_1D_fixed_f64(reinterpret_cast<double *>(buf_out), in, n_,
+                                      h.payload, h.bound, cudaStreamDefault);
     }
     else
     {
@@ -148,7 +190,8 @@ protected:
   /**
    * @brief Gets the maximum possible size of a compressed buffer.
    *
-   * The maximum size is calculated based on cuSZp's padding strategy.
+   * The maximum size is calculated based on cuSZp's padding strategy, plus
+   * the header that carries the bound.
    *
    * @return The maximum compressed buffer size in bytes.
    */
@@ -163,12 +206,24 @@ protected:
     else
         throw std::invalid_argument("invalid argument for float_kind");
 
-    return ((n_ + 262144 - 1) / 262144 * 262144) * elem_size;
+    return kCuSZpHeaderBytes + ((n_ + 262144 - 1) / 262144 * 262144) * elem_size;
   }
 
 private:
   std::string float_kind_;
-  const double error_bound_; ///< Absolute error bound for compression.
+  const double error_bound_; ///< Error bound relative to each field's range (ErrorBound).
+
+  /// The absolute bound a field is compressed with: ErrorBound x (max - min).
+  /// A constant field (all zeros in the first time steps) has no range; then
+  /// ErrorBound x |value| (or ErrorBound if the value is 0), so that cuSZp
+  /// never gets a zero bound (it divides by it).
+  double effectiveBound(double mx, double mn) const {
+    const double b = error_bound_ * (mx - mn);
+    if (b > 0.0)
+      return b;
+    const double mag = std::max(std::fabs(mx), std::fabs(mn));
+    return error_bound_ * (mag > 0.0 ? mag : 1.0);
+  }
   const size_t n1_;          ///< First dimension of input data.
   const size_t n2_;          ///< Second dimension of input data.
   const size_t n3_;          ///< Third dimension of input data.

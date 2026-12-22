@@ -80,6 +80,28 @@ gpuzip_test(test_slot_capacity)
 gpuzip_test(test_checkpoint_meta)
 gpuzip_test(test_retrieve_stream)
 
+# cuSZp (opt-in, -DGPUZIP_TEST_CUSZP=1): fetches cuSZp V3.0.0, the API CompressorCuSZp uses, and builds the round
+# trip of test_cuszp.cu (every restored value within the bound the field was compressed with). cuSZp is built from
+# its sources here: its own CMake registers its tests in this ctest and fixes the architectures at sm_86 and below.
+option(GPUZIP_TEST_CUSZP "Build the cuSZp tests (fetches cuSZp)" OFF)
+if(GPUZIP_TEST_CUSZP)
+    FetchContent_Declare(cuszp
+        GIT_REPOSITORY https://github.com/szcompressor/cuSZp.git
+        GIT_TAG        cuSZp-V3.0.0
+        SOURCE_SUBDIR  sources-only)   # no CMakeLists.txt there: FetchContent only downloads
+    FetchContent_MakeAvailable(cuszp)
+    file(GLOB GPUZIP_CUSZP_SOURCES ${cuszp_SOURCE_DIR}/src/*.cu)
+    add_library(gpuzip_test_cuszp STATIC ${GPUZIP_CUSZP_SOURCES})
+    target_include_directories(gpuzip_test_cuszp PRIVATE ${cuszp_SOURCE_DIR}/src
+        PUBLIC ${cuszp_SOURCE_DIR}/include ${cuszp_SOURCE_DIR}/include/cuSZp)
+    set_target_properties(gpuzip_test_cuszp PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_STANDARD 17)
+    gpuzip_test(test_cuszp)
+    target_link_libraries(test_cuszp PRIVATE gpuzip_test_cuszp)
+    target_compile_definitions(test_cuszp PRIVATE CUSZP)
+    add_test(NAME cuszp_roundtrip COMMAND test_cuszp roundtrip)
+    set_tests_properties(cuszp_roundtrip PROPERTIES LABELS "gpu")
+endif()
+
 add_test(NAME bitcomp_write_extent COMMAND test_slot_capacity bitcomp_write_extent)
 add_test(NAME slot_fits_rounding COMMAND test_slot_capacity slot_fits_rounding)
 add_test(NAME slot_overflow_detected COMMAND test_slot_capacity slot_overflow_detected)
