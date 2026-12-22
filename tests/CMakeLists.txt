@@ -116,3 +116,35 @@ foreach(t ${ORDER_TESTS})
     add_test(NAME ${t} COMMAND test_retrieve_stream ${t})
 endforeach()
 set_tests_properties(${ORDER_TESTS} PROPERTIES LABELS "gpu")
+
+# Host tests (no GPU; the CUDA headers only for the types of common/structs.h). With
+# AddressSanitizer when the C++ compiler supports it, else with libstdc++'s bounds
+# checks, to catch reads out of range.
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_FLAGS "-fsanitize=address")
+set(CMAKE_REQUIRED_LINK_OPTIONS "-fsanitize=address")
+check_cxx_source_compiles("int main() { return 0; }" GPUZIP_HAVE_ASAN)
+unset(CMAKE_REQUIRED_FLAGS)
+unset(CMAKE_REQUIRED_LINK_OPTIONS)
+if(NOT GPUZIP_HAVE_ASAN)
+    message(WARNING "host tests: the C++ compiler has no AddressSanitizer; built with _GLIBCXX_ASSERTIONS")
+endif()
+function(gpuzip_host_test name)
+    add_executable(${name} ${name}.cpp)
+    target_include_directories(${name} PRIVATE "${GPUZIP_PREFETCH_INC}" "${CUDAToolkit_INCLUDE_DIRS}")
+    if(GPUZIP_HAVE_ASAN)
+        target_compile_options(${name} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+        target_link_options(${name} PRIVATE -fsanitize=address)
+    else()
+        target_compile_definitions(${name} PRIVATE _GLIBCXX_ASSERTIONS)
+    endif()
+endfunction()
+
+# Uniform schedule
+gpuzip_host_test(test_uniform_schedule)
+add_test(NAME uniform_schedule COMMAND test_uniform_schedule schedule)
+add_test(NAME uniform_one_step_rejected COMMAND test_uniform_schedule one_step)
+set_tests_properties(uniform_one_step_rejected PROPERTIES
+    PASS_REGULAR_EXPRESSION "UniformCheckpointing requires at least 2 time steps"
+    FAIL_REGULAR_EXPRESSION "the run completed although")
+set_tests_properties(uniform_schedule uniform_one_step_rejected PROPERTIES LABELS "host")

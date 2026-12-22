@@ -125,7 +125,16 @@ public:
                             "gpuzip_config->checkpointing_snaps > 0.\n");
         exit(-1);
       }
-      return new UniformCheckpointing(steps, gpuzip_config->checkpointing_snaps);
+      Checkpointing *uniform =
+          new UniformCheckpointing(steps, gpuzip_config->checkpointing_snaps);
+      const int stored = uniform->GetNumberOfCheckpoints();
+      if (stored != gpuzip_config->checkpointing_snaps) {
+        GPUZIPLogger::Warn("Uniform Checkpointing: Snaps=%d stores %d checkpoints "
+                           "(one every %d steps).\n",
+                           gpuzip_config->checkpointing_snaps, stored,
+                           steps / gpuzip_config->checkpointing_snaps + 1);
+      }
+      return uniform;
     }
   }
 
