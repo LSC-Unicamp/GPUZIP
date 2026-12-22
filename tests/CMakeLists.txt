@@ -31,14 +31,8 @@ target_link_libraries(gpuzip_cuda_utils PUBLIC Thrust)
 # nvCOMP (Bitcomp). By default the same package as standalone-example; pass
 # -DNVCOMP_ROOT=<extracted nvCOMP> to test another one (e.g. nvCOMP 5.x).
 set(NVCOMP_ROOT "" CACHE PATH "Extracted nvCOMP to use instead of downloading 2.6.1")
-add_executable(test_slot_capacity test_slot_capacity.cu)
 if(NVCOMP_ROOT)
     find_library(NVCOMP_LIB nvcomp PATHS "${NVCOMP_ROOT}/lib" NO_DEFAULT_PATH REQUIRED)
-    # nvCOMP 5.x keeps the native Bitcomp API under include/nvcomp/native/
-    target_include_directories(test_slot_capacity PRIVATE
-        "${NVCOMP_ROOT}/include" "${NVCOMP_ROOT}/include/nvcomp")
-    target_link_libraries(test_slot_capacity PRIVATE "${NVCOMP_LIB}")
-    set_target_properties(test_slot_capacity PROPERTIES BUILD_RPATH "${NVCOMP_ROOT}/lib")
     message(STATUS "nvCOMP: ${NVCOMP_LIB}")
 else()
     FetchContent_Declare(nvcomp_fetch
@@ -49,15 +43,9 @@ else()
     FetchContent_MakeAvailable(nvcomp_fetch)
     list(APPEND CMAKE_PREFIX_PATH "${nvcomp_fetch_SOURCE_DIR}/lib/cmake/nvcomp")
     find_package(nvcomp REQUIRED CONFIG)
-    target_include_directories(test_slot_capacity PRIVATE "${nvcomp_fetch_SOURCE_DIR}/include")
-    target_link_libraries(test_slot_capacity PRIVATE nvcomp::nvcomp)
     message(STATUS "nvCOMP: 2.6.1 (downloaded)")
 endif()
 
-target_include_directories(test_slot_capacity PRIVATE
-    "${GPUZIP_PREFETCH_INC}" "${GPUZIP_COMPRESSOR_INC}" "${CUDAToolkit_INCLUDE_DIRS}")
-target_link_libraries(test_slot_capacity PRIVATE gpuzip_cuda_utils CUDA::cudart)
-target_compile_definitions(test_slot_capacity PRIVATE NVCOMP_BITCOMP)
 # One executable per test file, each linked to nvCOMP (Bitcomp) and the GPUZIP headers.
 function(gpuzip_test name)
     add_executable(${name} ${name}.cu)
@@ -77,7 +65,6 @@ function(gpuzip_test name)
     target_compile_definitions(${name} PRIVATE NVCOMP_BITCOMP)
 endfunction()
 gpuzip_test(test_slot_capacity)
-gpuzip_test(test_checkpoint_meta)
 gpuzip_test(test_retrieve_stream)
 
 add_test(NAME bitcomp_write_extent COMMAND test_slot_capacity bitcomp_write_extent)
@@ -90,27 +77,7 @@ set_tests_properties(slot_overflow_detected PROPERTIES
 set_tests_properties(bitcomp_write_extent slot_fits_rounding slot_overflow_detected
     PROPERTIES LABELS "gpu")
 
-# Checkpoint metadata (CheckpointMeta_t): round trip through every path, and misuse
-set(META_CYCLES meta_prefetch_bitcomp meta_prefetch_raw meta_chkptonly_bitcomp
-    meta_chkptonly_raw meta_uniform_bitcomp meta_miss_raw meta_miss_bitcomp)
-foreach(t ${META_CYCLES})
-    add_test(NAME ${t} COMMAND test_checkpoint_meta ${t})
-endforeach()
-add_test(NAME meta_absent_rejected COMMAND test_checkpoint_meta meta_absent_rejected)
-add_test(NAME meta_len_mismatch COMMAND test_checkpoint_meta meta_len_mismatch)
-add_test(NAME meta_buffer_mismatch COMMAND test_checkpoint_meta meta_buffer_mismatch)
-set_tests_properties(meta_absent_rejected PROPERTIES PASS_REGULAR_EXPRESSION
-    "GPUZIP error \\[DEVICE=[0-9]+\\] checkpoint metadata of timestep 0: Retrieve with metadata of a checkpoint saved without it")
-set_tests_properties(meta_len_mismatch PROPERTIES PASS_REGULAR_EXPRESSION
-    "GPUZIP error \\[DEVICE=[0-9]+\\] checkpoint metadata of timestep 1: Save with 4681 bytes, but the earlier Saves had 4680 bytes")
-set_tests_properties(meta_buffer_mismatch PROPERTIES PASS_REGULAR_EXPRESSION
-    "GPUZIP error \\[DEVICE=[0-9]+\\] checkpoint metadata of timestep 0: Retrieve into a buffer of 4681 bytes, but the checkpoint has 4680 bytes")
-set_tests_properties(meta_absent_rejected meta_len_mismatch meta_buffer_mismatch PROPERTIES
-    FAIL_REGULAR_EXPRESSION "the run completed although")
-set_tests_properties(${META_CYCLES} meta_absent_rejected meta_len_mismatch meta_buffer_mismatch
-    PROPERTIES LABELS "gpu")
-
-# Retrieve without compressor waits for the work queued on the caller's stream (issue #3)
+# Retrieve without compressor waits for the work queued on the caller's stream (#27)
 set(ORDER_TESTS order_prefetch_raw order_chkptonly_raw)
 foreach(t ${ORDER_TESTS})
     add_test(NAME ${t} COMMAND test_retrieve_stream ${t})

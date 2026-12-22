@@ -1,10 +1,10 @@
 /**
  * GPU tests for the ordering of Retrieve without compressor against the
- * caller's stream (PrivateGPUZIP issue #3).
+ * caller's stream (#27).
  *
  * A solver can still have work queued on its stream that uses the fields when
- * it calls Retrieve(timestep, curr, prev, stream): awave3d's imaging condition
- * reads the forward field just before a restore. The copies into curr and prev
+ * it calls Retrieve(timestep, curr, prev, stream): an imaging condition, for
+ * example, reads the forward field just before a restore. The copies into curr and prev
  * must start only after that work. Each restore here first queues, on the
  * caller's stream, a kernel that waits WAIT_MS and then copies curr; that copy
  * must still see the field from before the restore (zeros), and after the
