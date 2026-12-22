@@ -1051,6 +1051,10 @@ public:
     fprintf(stderr, "=====================================================\n");
   }
 
+  // The counters printed by Report(), read by the tests (tests/test_retrieve_stream.cu)
+  int GetHitsCount() const { return hitsCount; }         ///< hits, prefetched included
+  int GetMissesCount() const { return actualMissesCount; } ///< unavoidable misses
+
   /**
    * @brief Initializes the GPUZIP prefetching system.
    *
